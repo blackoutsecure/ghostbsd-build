@@ -17,32 +17,57 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 # Use find to locate base files and extract filenames directly, converting newlines to spaces
-desktop_list=$(find packages -type f ! -name '*base*' ! -name '*common*' ! -name '*drivers*' -exec basename {} \; | sort -u | tr '\n' ' ')
+# Strip any per-arch suffix (e.g. "mate.aarch64" -> "mate") so the help text only shows
+# the canonical desktop names.
+desktop_list=$(find packages -type f ! -name '*base*' ! -name '*common*' ! -name '*drivers*' -exec basename {} \; | sed 's/\.[^.]*$//' | sort -u | tr '\n' ' ')
 
 # Find all files in the desktop_config directory
 desktop_config_list=$(find desktop_config -type f)
 help_function()
 {
-  printf "Usage: %s -d desktop -b build_type\n" "$0"
+  printf "Usage: %s -d desktop -b build_type [-a arch]\n" "$0"
   printf "\t-h for help\n"
   printf "\t-d Desktop: %s\n" "${desktop_list}"
   printf "\t-b Build type: unstable, testing, or release\n"
+  printf "\t-a Architecture: amd64 (default) or aarch64 (alias: arm64)\n"
    exit 1 # Exit script after printing help
 }
-# Set mate and release to be default
+# Set mate and release to be default; default arch follows the build host.
 export desktop="mate"
 export build_type="release"
+export arch="$(uname -m)"
 
-while getopts "d:b:h" opt
+while getopts "d:b:a:h" opt
 do
    case "$opt" in
       'd') export desktop="$OPTARG" ;;
       'b') export build_type="$OPTARG" ;;
+      'a') export arch="$OPTARG" ;;
       'h') help_function ;;
       '?') help_function ;;
       *) help_function ;;
    esac
 done
+
+# Normalize and validate the requested architecture.  The repository currently
+# supports building on the same architecture as the host (no cross builds);
+# pkg(8) will resolve ${ABI} from the host, so amd64 hosts produce amd64 ISOs
+# and aarch64 hosts produce aarch64 ISOs.
+case "${arch}" in
+  amd64|x86_64)   arch="amd64" ;;
+  aarch64|arm64)  arch="aarch64" ;;
+  *)
+    echo "Unsupported architecture: ${arch}"
+    echo "Supported: amd64, aarch64 (arm64)"
+    exit 1
+    ;;
+esac
+export arch
+
+if [ "${arch}" != "$(uname -m | sed -e 's/^x86_64$/amd64/' -e 's/^arm64$/aarch64/')" ]; then
+  echo "Warning: requested arch '${arch}' differs from host '$(uname -m)'."
+  echo "         Cross-arch builds are not supported; pkg(8) will use the host ABI."
+fi
 
 if [ "${build_type}" = "testing" ] ; then
   PKG_CONF="GhostBSD_Testing"
@@ -55,8 +80,9 @@ else
   exit 1
 fi
 
-# validate desktop packages
-if [ ! -f "${cwd}/packages/${desktop}" ] ; then
+# validate desktop packages.  A per-arch override (packages/<desktop>.<arch>)
+# takes precedence over the canonical file when present.
+if [ ! -f "${cwd}/packages/${desktop}" ] && [ ! -f "${cwd}/packages/${desktop}.${arch}" ] ; then
   echo "The packages/${desktop} file does not exist."
   echo "Please create a package file named '${desktop}'and place it under packages/."
   echo "Or use a valid desktop below:"
@@ -94,6 +120,22 @@ export live_user
 time_stamp=""
 release_stamp=""
 label="GhostBSD"
+
+# read_pkg_list <relative-path-under-packages>
+#
+# Print the contents of an arch-specific override file (e.g. packages/base.aarch64
+# or packages/vital/base.aarch64) when one exists; otherwise fall back to the
+# canonical file (packages/base).  This keeps all per-arch deltas (no lib32 on
+# arm64, different driver set, etc.) out of the main build flow.
+read_pkg_list()
+{
+  _name="$1"
+  if [ -f "${cwd}/packages/${_name}.${arch}" ]; then
+    cat "${cwd}/packages/${_name}.${arch}"
+  else
+    cat "${cwd}/packages/${_name}"
+  fi
+}
 
 workspace()
 {
@@ -147,8 +189,8 @@ workspace()
 base()
 {
   log "Installing base system packages..."
-  base_list="$(cat "${cwd}/packages/base")"
-  vital_base="$(cat "${cwd}/packages/vital/base")"
+  base_list="$(read_pkg_list base)"
+  vital_base="$(read_pkg_list vital/base)"
   mkdir -p ${release}/etc
   cp /etc/resolv.conf ${release}/etc/resolv.conf
   mkdir -p ${release}/var/cache/pkg
@@ -175,7 +217,14 @@ set_ghostbsd_version()
   else
     version="-$(cat ${release}/etc/version)"
   fi
-  iso_path="${iso}/${label}${version}${release_stamp}${time_stamp}${community}.iso"
+  # Tag the ISO with the architecture for non-amd64 builds so amd64 and
+  # aarch64 artefacts can coexist on the mirror.
+  if [ "${arch}" = "amd64" ] ; then
+    arch_tag=""
+  else
+    arch_tag="-${arch}"
+  fi
+  iso_path="${iso}/${label}${version}${release_stamp}${time_stamp}${community}${arch_tag}.iso"
 }
 
 packages_software()
@@ -191,11 +240,11 @@ packages_software()
   mkdir -p ${release}/var/cache/pkg
   mount_nullfs ${packages_storage} ${release}/var/cache/pkg
   mount -t devfs devfs ${release}/dev
-  de_packages="$(cat "${cwd}/packages/${desktop}")"
-  common_packages="$(cat "${cwd}/packages/common")"
-  drivers_packages="$(cat "${cwd}/packages/drivers")"
-  vital_de_packages="$(cat "${cwd}/packages/vital/${desktop}")"
-  vital_common_packages="$(cat "${cwd}/packages/vital/common")"
+  de_packages="$(read_pkg_list "${desktop}")"
+  common_packages="$(read_pkg_list common)"
+  drivers_packages="$(read_pkg_list drivers)"
+  vital_de_packages="$(read_pkg_list "vital/${desktop}")"
+  vital_common_packages="$(read_pkg_list vital/common)"
   # shellcheck disable=SC2086
   pkg -c ${release} install -y ${de_packages} ${common_packages} ${drivers_packages}
   # shellcheck disable=SC2086
@@ -208,6 +257,13 @@ packages_software()
 
 fetch_x_drivers_packages()
 {
+  # Out-of-tree NVIDIA / xlibre-nvidia / egl-x11 packages only ship for amd64.
+  # Skip on every other architecture instead of polluting the live medium with
+  # an empty xdrivers/ tree or failing pkg(8) queries.
+  if [ "${arch}" != "amd64" ] ; then
+    log "Skipping X drivers fetch on ${arch} (amd64-only packages)"
+    return 0
+  fi
   log "Fetching X drivers packages..."
   if [ "${build_type}" = "release" ] ; then
     pkg_url=$(pkg -R pkg/ -vv | grep '/stable.*/latest' | cut -d '"' -f2)
@@ -232,8 +288,14 @@ rc()
   chroot ${release} touch /etc/rc.conf
   chroot ${release} sysrc hostname='livecd'
   chroot ${release} sysrc zfs_enable="YES"
-  chroot ${release} sysrc kld_list="linux linux64 cuse fusefs hgame"
-  chroot ${release} sysrc linux_enable="YES"
+  # The Linuxulator (linux/linux64) and the hgame Hyper-V helper are amd64-only
+  # kernel modules.  On aarch64 we load only the portable userspace helpers.
+  if [ "${arch}" = "amd64" ] ; then
+    chroot ${release} sysrc kld_list="linux linux64 cuse fusefs hgame"
+    chroot ${release} sysrc linux_enable="YES"
+  else
+    chroot ${release} sysrc kld_list="cuse fusefs"
+  fi
   chroot ${release} sysrc devfs_enable="YES"
   chroot ${release} sysrc devfs_system_ruleset="devfsrules_common"
   chroot ${release} sysrc moused_enable="YES"
@@ -311,12 +373,19 @@ boot()
   cd "${cwd}"
   cp LICENSE ${cd_root}/LICENSE
   cp -R boot/ ${cd_root}/boot/
+  # Drop in arch-specific loader.conf overrides (e.g. boot/loader.conf.aarch64)
+  # if available, so we can ship arm64-only tunables without touching the
+  # default amd64 loader.conf.
+  if [ -f "${cwd}/boot/loader.conf.${arch}" ] ; then
+    log "Applying arch-specific loader.conf for ${arch}"
+    cp "${cwd}/boot/loader.conf.${arch}" "${cd_root}/boot/loader.conf"
+  fi
   mkdir ${cd_root}/etc
 
   # Try to unmount dev and release if mounted
   umount ${release}/dev >/dev/null 2>/dev/null || true
   umount ${release} >/dev/null 2>/dev/null || true
-  
+
   # Export ZFS pool and ensure it's clean
   zpool export ghostbsd
   timeout=10
@@ -334,7 +403,9 @@ image()
 {
   log "Creating ISO image..."
   cd script
-  sh mkisoimages.sh -b $label "$iso_path" ${cd_root}
+  # mkisoimages.sh dispatches its bootable layout from $TARGET (BIOS+UEFI on
+  # amd64, UEFI-only on aarch64).
+  TARGET=${arch} sh mkisoimages.sh -b $label "$iso_path" ${cd_root}
   cd -
   ls -lh "$iso_path"
   cd ${iso}

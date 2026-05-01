@@ -39,17 +39,38 @@ if [ -z $MKIMG ]; then
     MKIMG=mkimg
 fi
 
+# TARGET selects the boot layout: amd64 produces a hybrid BIOS+UEFI ISO,
+# aarch64 produces a UEFI-only ISO with a GPT in the System Area so the same
+# image can be `dd`'d to USB media.  Default to the host architecture when
+# the caller did not export TARGET.
+TARGET=${TARGET:-$(uname -m)}
+case "${TARGET}" in
+    x86_64) TARGET=amd64 ;;
+    arm64)  TARGET=aarch64 ;;
+esac
+
 if [ "$1" = "-b" ]; then
     BASEBITSDIR="$4"
-    # This is highly x86-centric and will be used directly below.
-    bootable="-o bootimage=i386;$BASEBITSDIR/boot/cdboot -o no-emul-boot"
 
-    # Make EFI system partition.
+    # Make EFI system partition (shared by both arches).
     espfilename=$(mktemp /tmp/efiboot.XXXXXX)
     # ESP file size in KB.
     espsize="2048"
     make_esp_file ${espfilename} ${espsize} ${BASEBITSDIR}/boot/loader.efi
-    bootable="$bootable -o bootimage=i386;${espfilename} -o no-emul-boot -o platformid=efi"
+
+    case "${TARGET}" in
+        aarch64)
+            # arm64 has no legacy BIOS path -- the ESP is the only El Torito
+            # boot image.  Note the makefs syntax: `bootimage=efi;` (not
+            # `i386;`) which matches FreeBSD's release/arm64/mkisoimages.sh.
+            bootable="-o bootimage=efi;${espfilename} -o no-emul-boot -o platformid=efi"
+            ;;
+        amd64|*)
+            # x86: pair a BIOS El Torito image (cdboot) with the ESP for UEFI.
+            bootable="-o bootimage=i386;$BASEBITSDIR/boot/cdboot -o no-emul-boot"
+            bootable="$bootable -o bootimage=i386;${espfilename} -o no-emul-boot -o platformid=efi"
+            ;;
+    esac
 
     shift
 else
@@ -75,7 +96,10 @@ if [ "$bootable" != "" ]; then
     # Look for the EFI System Partition image we dropped in the ISO image.
     for entry in `$ETDUMP --format shell $NAME`; do
         eval $entry
-        if [ "$et_platform" = "efi" ]; then
+        # On arm64 there is only one El Torito entry and etdump may report it
+        # as "default" rather than "efi".
+        if [ "$et_platform" = "efi" ] || \
+           { [ "${TARGET}" = "aarch64" ] && [ "$et_platform" = "default" ]; }; then
             espstart=`expr $et_lba \* 2048`
             espsize=`expr $et_sectors \* 512`
             espparam="-p efi::$espsize:$espstart"
@@ -83,16 +107,31 @@ if [ "$bootable" != "" ]; then
         fi
     done
 
-    # Create a GPT image containing the partitions we need for hybrid boot.
     imgsize=`stat -f %z "$NAME"`
-    $MKIMG -s gpt \
-        --capacity $imgsize \
-        -b "$BASEBITSDIR/boot/pmbr" \
-        -p freebsd-boot:="$BASEBITSDIR/boot/isoboot" \
-        $espparam \
-        -o hybrid.img
 
-    # Drop the PMBR, GPT, and boot code into the System Area of the ISO.
-    dd if=hybrid.img of="$NAME" bs=32k count=1 conv=notrunc
-    rm -f hybrid.img
+    case "${TARGET}" in
+        aarch64)
+            # arm64: GPT-only image (no PMBR / freebsd-boot slice exists).
+            efifilename=$(mktemp /tmp/efi.img.XXXXXX)
+            $MKIMG -s gpt \
+                --capacity $imgsize \
+                $espparam \
+                -o $efifilename
+            dd if=$efifilename of="$NAME" bs=32k count=1 conv=notrunc
+            rm -f $efifilename
+            ;;
+        amd64|*)
+            # amd64: hybrid PMBR + GPT with freebsd-boot for legacy BIOS.
+            $MKIMG -s gpt \
+                --capacity $imgsize \
+                -b "$BASEBITSDIR/boot/pmbr" \
+                -p freebsd-boot:="$BASEBITSDIR/boot/isoboot" \
+                $espparam \
+                -o hybrid.img
+
+            # Drop the PMBR, GPT, and boot code into the System Area of the ISO.
+            dd if=hybrid.img of="$NAME" bs=32k count=1 conv=notrunc
+            rm -f hybrid.img
+            ;;
+    esac
 fi
